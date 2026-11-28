@@ -4,7 +4,14 @@ import chalk from "chalk";
 import ora from "ora";
 import { readFileSync } from "fs";
 import { HevyClient } from "./api.js";
-import { clearApiKey, CONFIG_FILE, getApiKey, setApiKey } from "./config.js";
+import { clearApiKey, getApiKey, getConfigFile, setApiKey } from "./config.js";
+import {
+  formatWorkoutDuration,
+  getExerciseMuscleGroup,
+  getExerciseTitle,
+  getList,
+  type ListResponse,
+} from "./helpers.js";
 import { formatDate, highlight, maskKey, muted, renderTable } from "./ui.js";
 
 const pkg = JSON.parse(
@@ -14,28 +21,6 @@ const pkg = JSON.parse(
 type OutputOptions = {
   json?: boolean;
 };
-
-type ListResponse<T> = {
-  data?: T[];
-  items?: T[];
-  workouts?: T[];
-  exercises?: T[];
-  routines?: T[];
-};
-
-function getList<T>(response: T[] | ListResponse<T>): T[] {
-  if (Array.isArray(response)) {
-    return response;
-  }
-  return (
-    response.data ??
-    response.items ??
-    response.workouts ??
-    response.exercises ??
-    response.routines ??
-    []
-  );
-}
 
 function outputJson(payload: unknown): void {
   console.log(JSON.stringify(payload, null, 2));
@@ -100,9 +85,9 @@ auth
     try {
       await setApiKey(apiKey);
       if (opts.json) {
-        outputJson({ saved: true, configPath: CONFIG_FILE });
+        outputJson({ saved: true, configPath: getConfigFile() });
       } else {
-        console.log(`${highlight("Saved")}: ${CONFIG_FILE}`);
+        console.log(`${highlight("Saved")}: ${getConfigFile()}`);
         console.log(`${highlight("Key")}: ${maskKey(apiKey)}`);
       }
     } catch (error) {
@@ -114,7 +99,8 @@ auth
 auth
   .command("show")
   .description("show current API key")
-  .action(async () => {
+  .option("--reveal", "include raw API key in JSON output")
+  .action(async (options: { reveal?: boolean }) => {
     const opts = program.opts<OutputOptions>();
     try {
       const { apiKey, source } = await getApiKey();
@@ -122,7 +108,11 @@ auth
         throw new Error("No API key configured.");
       }
       if (opts.json) {
-        outputJson({ apiKey, masked: maskKey(apiKey), source });
+        outputJson(
+          options.reveal
+            ? { apiKey, masked: maskKey(apiKey), source }
+            : { masked: maskKey(apiKey), source }
+        );
       } else {
         console.log(`${highlight("Key")}: ${maskKey(apiKey)} ${muted(`(${source})`)}`);
       }
@@ -142,7 +132,7 @@ auth
       if (opts.json) {
         outputJson({ cleared: true });
       } else {
-        console.log(`${highlight("Cleared")}: ${CONFIG_FILE}`);
+        console.log(`${highlight("Cleared")}: ${getConfigFile()}`);
       }
     } catch (error) {
       outputError(error, opts);
@@ -176,7 +166,7 @@ workouts
           workout.id ?? "—",
           workout.title ?? workout.name ?? "Untitled",
           formatDate(workout.start_time ?? workout.startTime ?? workout.date),
-          workout.duration ?? workout.duration_minutes ?? "—",
+          formatWorkoutDuration(workout),
         ]);
         console.log(renderTable(["ID", "Title", "Start", "Duration"], rows));
       }
@@ -197,7 +187,9 @@ workouts
     try {
       const { apiKey } = await requireApiKey();
       const client = createClient(apiKey);
-      const response = await client.get<Record<string, unknown>>(`/workouts/${id}`);
+      const response = await client.get<Record<string, unknown>>(
+        `/workouts/${encodeURIComponent(id)}`
+      );
       if (opts.json) {
         outputJson(response);
       } else {
@@ -242,7 +234,7 @@ workouts
 const exercises = program.command("exercises").description("exercise catalog");
 
 async function handleExercisesList(
-  options: { page?: string; pageSize?: string; query?: string },
+  options: { page?: string; pageSize?: string; query?: string; allPages?: boolean },
   opts: OutputOptions
 ): Promise<void> {
   const spinner = opts.json ? null : ora("Fetching exercises...").start();
@@ -251,13 +243,39 @@ async function handleExercisesList(
     const client = createClient(apiKey);
     const page = toNumber(options.page, 1);
     const pageSize = toNumber(options.pageSize, 25);
-    const response = await client.get<unknown>("/exercises", { page, pageSize });
-    let items = getList<any>(response as any);
+    let items: any[] = [];
+
+    if (options.allPages) {
+      const maxPages = 50;
+      let currentPage = page;
+      while (currentPage <= maxPages) {
+        const response = await client.get<ListResponse<any>>("/exercise_templates", {
+          page: currentPage,
+          pageSize,
+        });
+        const pageItems = getList<any>(response);
+        items.push(...pageItems);
+        const pageCount =
+          typeof response === "object" && response && "page_count" in response
+            ? Number(response.page_count)
+            : 1;
+        if (!pageItems.length || !Number.isFinite(pageCount) || currentPage >= pageCount) {
+          break;
+        }
+        currentPage += 1;
+      }
+    } else {
+      const response = await client.get<ListResponse<any>>("/exercise_templates", {
+        page,
+        pageSize,
+      });
+      items = getList<any>(response);
+    }
 
     if (options.query) {
       const query = String(options.query).toLowerCase();
       items = items.filter((exercise: any) =>
-        String(exercise.name ?? "").toLowerCase().includes(query)
+        getExerciseTitle(exercise).toLowerCase().includes(query)
       );
     }
 
@@ -267,8 +285,8 @@ async function handleExercisesList(
       spinner?.succeed(`Loaded ${items.length} exercises`);
       const rows = items.map((exercise: any) => [
         exercise.id ?? "—",
-        exercise.name ?? "—",
-        exercise.muscle_group ?? exercise.muscleGroup ?? "—",
+        getExerciseTitle(exercise),
+        getExerciseMuscleGroup(exercise),
         exercise.equipment ?? "—",
       ]);
       console.log(renderTable(["ID", "Name", "Muscle", "Equipment"], rows));
@@ -297,7 +315,7 @@ exercises
   .argument("<query>", "search query")
   .action(async (query) => {
     const opts = program.opts<OutputOptions>();
-    await handleExercisesList({ query, page: "1", pageSize: "50" }, opts);
+    await handleExercisesList({ query, page: "1", pageSize: "100", allPages: true }, opts);
   });
 
 const routines = program.command("routines").description("routine library");
@@ -346,7 +364,9 @@ routines
     try {
       const { apiKey } = await requireApiKey();
       const client = createClient(apiKey);
-      const response = await client.get<Record<string, unknown>>(`/routines/${id}`);
+      const response = await client.get<Record<string, unknown>>(
+        `/routines/${encodeURIComponent(id)}`
+      );
       if (opts.json) {
         outputJson(response);
       } else {
